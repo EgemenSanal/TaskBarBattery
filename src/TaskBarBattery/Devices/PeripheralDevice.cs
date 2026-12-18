@@ -8,7 +8,8 @@ internal sealed record PeripheralDevice(
     string Name,
     DeviceKind Kind,
     int? BatteryPercent,
-    string Source);       // which provider produced the battery value
+    string Source,        // which provider produced the battery value
+    string? Note = null); // extra status shown to the user, e.g. "charging"
 
 /// <summary>A source of devices and battery levels. Add new ones (GATT, gamepads, vendor SDKs) by implementing this.</summary>
 internal interface IBatteryProvider : IDisposable

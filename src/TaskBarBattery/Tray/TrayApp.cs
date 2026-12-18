@@ -16,11 +16,12 @@ internal sealed class TrayApp
     private const uint WM_DEVICES_CHANGED = WM_APP + 2;
     private const ushort AppIconId = 1;
     private static readonly UIntPtr RefreshTimerId = 1;
+    private static readonly UIntPtr PromoteTimerId = 2;
     private const uint RefreshIntervalMs = 5 * 60 * 1000; // safety net only; updates are event-driven
 
-    private const int CmdRefresh = 1, CmdStartup = 2, CmdStylePercent = 3, CmdStyleDevice = 4, CmdTaskbarSettings = 5, CmdExit = 6;
+    private const int CmdRefresh = 1, CmdStartup = 2, CmdStylePercent = 3, CmdStyleDevice = 4, CmdTaskbarSettings = 5, CmdExit = 6, CmdAutoShow = 7;
 
-    private readonly DeviceMonitor _monitor = new(new BluetoothBatteryProvider());
+    private readonly DeviceMonitor _monitor = new(new BluetoothBatteryProvider(), new HidBatteryProvider());
     private readonly Dictionary<string, TrayIcon> _icons = new();
     private IReadOnlyList<PeripheralDevice> _devices = Array.Empty<PeripheralDevice>();
     private TrayIcon? _appIcon;
@@ -29,6 +30,8 @@ internal sealed class TrayApp
     private uint _taskbarCreated;
     private int _changePending;
     private bool _balloonPending;
+    private bool _promotePending;
+    private int _promoteAttempts;
 
     public int Run()
     {
@@ -103,7 +106,8 @@ internal sealed class TrayApp
                     return IntPtr.Zero;
 
                 case WM_TIMER:
-                    _ = _monitor.RefreshAsync();
+                    if ((nuint)wParam == PromoteTimerId) PromoteIcons();
+                    else _ = _monitor.RefreshAsync();
                     return IntPtr.Zero;
 
                 case WM_SETTINGCHANGE:
@@ -182,17 +186,51 @@ internal sealed class TrayApp
             _appIcon = null;
         }
 
+        SchedulePromotion();
+
         if (_balloonPending)
         {
             var first = _icons.Values.FirstOrDefault() ?? _appIcon;
             if (first is not null)
             {
                 first.ShowBalloon("TaskBarBattery is running",
-                    "Windows may hide new icons behind the ^ arrow. Click an icon and choose " +
-                    "\"Show icons on taskbar…\" to keep them visible.");
+                    "Battery levels of your wireless devices now appear in the taskbar. Click an icon for options.");
                 _balloonPending = false;
             }
         }
+    }
+
+    // ---- Taskbar visibility -------------------------------------------------
+
+    private IEnumerable<TrayIcon> AllIcons() =>
+        _appIcon is null ? _icons.Values : _icons.Values.Append(_appIcon);
+
+    /// <summary>Explorer registers a new icon shortly after NIM_ADD, so promote a moment later.</summary>
+    private void SchedulePromotion()
+    {
+        if (!AppSettings.AutoShowIcons || _promotePending) return;
+        var done = AppSettings.PromotedIconIds;
+        if (AllIcons().All(i => done.Contains(i.Id))) return;
+        _promotePending = true;
+        _promoteAttempts = 0;
+        SetTimer(_hwnd, PromoteTimerId, 1500, IntPtr.Zero);
+    }
+
+    private void PromoteIcons()
+    {
+        KillTimer(_hwnd, PromoteTimerId);
+        var icons = AllIcons().ToList();
+        var promoted = TrayPromotion.PromoteNew(icons.Select(i => i.Id).ToList(), out var missing);
+        foreach (var icon in icons.Where(i => promoted.Contains(i.Id)))
+            icon.Recreate(); // make Explorer apply the new setting now
+
+        if (missing.Count > 0 && ++_promoteAttempts < 5)
+        {
+            SetTimer(_hwnd, PromoteTimerId, 2000, IntPtr.Zero); // not registered yet; try again
+            return;
+        }
+        if (missing.Count > 0) Log.Write($"Icons never registered for promotion: {string.Join(", ", missing)}");
+        _promotePending = false;
     }
 
     /// <summary>Stable 16-bit id per device, so Windows remembers its visibility setting.</summary>
@@ -216,7 +254,8 @@ internal sealed class TrayApp
 
     private static string Tooltip(PeripheralDevice d) =>
         $"{d.Name}\n{DeviceKindText.Label(d.Kind)} · " +
-        (d.BatteryPercent is int p ? $"{p}%" : "battery level not reported");
+        (d.BatteryPercent is int p ? $"{p}%" : "battery level not reported") +
+        (d.Note is null ? "" : $" · {d.Note}");
 
     // ---- Menu --------------------------------------------------------------
 
@@ -233,7 +272,7 @@ internal sealed class TrayApp
             }
             foreach (var d in _devices)
             {
-                string level = d.BatteryPercent is int p ? $"{p}%" : "battery not reported";
+                string level = (d.BatteryPercent is int p ? $"{p}%" : "battery not reported") + (d.Note is null ? "" : $" ({d.Note})");
                 string text = $"    {d.Name} ({DeviceKindText.Label(d.Kind)})\t{level}".Replace("&", "&&");
                 AppendMenuW(menu, MF_STRING, 0, text);
             }
@@ -246,7 +285,8 @@ internal sealed class TrayApp
             AppendMenuW(styleMenu, MF_STRING | MFT_RADIOCHECK | (style == IconStyle.DevicePicture ? MF_CHECKED : 0), CmdStyleDevice, "Device picture with bar");
             AppendMenuW(menu, MF_STRING | MF_POPUP, (UIntPtr)(ulong)styleMenu, "Icon style");
 
-            AppendMenuW(menu, MF_STRING, CmdTaskbarSettings, "Show icons on taskbar…");
+            AppendMenuW(menu, MF_STRING | (AppSettings.AutoShowIcons ? MF_CHECKED : 0), CmdAutoShow, "Show new device icons on taskbar");
+            AppendMenuW(menu, MF_STRING, CmdTaskbarSettings, "Taskbar icon settings…");
             AppendMenuW(menu, MF_STRING | (StartupManager.IsEnabled ? MF_CHECKED : 0), CmdStartup, "Start with Windows");
             AppendMenuW(menu, MF_SEPARATOR, 0, null);
             AppendMenuW(menu, MF_STRING, CmdExit, "Exit");
@@ -281,6 +321,10 @@ internal sealed class TrayApp
                 AppSettings.IconStyle = IconStyle.DevicePicture;
                 SyncIcons();
                 break;
+            case CmdAutoShow:
+                AppSettings.AutoShowIcons = !AppSettings.AutoShowIcons;
+                SchedulePromotion();
+                break;
             case CmdTaskbarSettings:
                 ShellExecuteW(IntPtr.Zero, "open", "ms-settings:taskbar", null, null, 1);
                 break;
@@ -298,6 +342,7 @@ internal sealed class TrayApp
         if (_shutDown) return;
         _shutDown = true;
         KillTimer(_hwnd, RefreshTimerId);
+        KillTimer(_hwnd, PromoteTimerId);
         _monitor.Changed -= OnMonitorChanged;
         _monitor.Dispose();
         foreach (var icon in _icons.Values) icon.Dispose();

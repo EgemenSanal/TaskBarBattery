@@ -57,6 +57,18 @@ internal sealed class TrayIcon : IDisposable
         Add();
     }
 
+    /// <summary>Remove and add again so Explorer re-reads this icon's visibility setting.</summary>
+    public void Recreate()
+    {
+        if (_added)
+        {
+            var d = NewData(0);
+            Shell_NotifyIconW(NIM_DELETE, ref d);
+        }
+        _added = false;
+        Add();
+    }
+
     public void ShowBalloon(string title, string text)
     {
         if (!_added) return;

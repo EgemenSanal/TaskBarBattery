@@ -33,6 +33,7 @@ internal sealed class BluetoothBatteryProvider : IBatteryProvider
     {
         public Guid? Container;
         public int? Battery;
+        public string? Name;
     }
 
     private readonly object _gate = new();
@@ -42,7 +43,8 @@ internal sealed class BluetoothBatteryProvider : IBatteryProvider
     private DeviceWatcher? _nodeWatcher;
     private volatile bool _disposed;
 
-    public string Name => "Windows Bluetooth";
+    public string Name => "Windows battery reporting";
+    private static readonly Guid LocalMachineContainer = new("00000000-0000-0000-ffff-ffffffffffff");
     public event Action? Changed;
 
     public void Start()
@@ -59,8 +61,8 @@ internal sealed class BluetoothBatteryProvider : IBatteryProvider
         _aepWatcher.Stopped += (w, _) => RestartLater(w, () => { lock (_gate) _endpoints.Clear(); });
 
         _nodeWatcher = CreateWatcher(NodeSelector, NodeProperties, null, DeviceInformationKind.Device);
-        _nodeWatcher.Added += (_, di) => { if (StoreNode(di.Id, di.Properties, isNew: true)) RaiseChanged(); };
-        _nodeWatcher.Updated += (_, u) => { if (StoreNode(u.Id, u.Properties, isNew: false)) RaiseChanged(); };
+        _nodeWatcher.Added += (_, di) => { if (StoreNode(di.Id, di.Properties, isNew: true, di.Name)) RaiseChanged(); };
+        _nodeWatcher.Updated += (_, u) => { if (StoreNode(u.Id, u.Properties, isNew: false, null)) RaiseChanged(); };
         _nodeWatcher.Removed += (_, u) =>
         {
             bool hadBattery;
@@ -87,7 +89,7 @@ internal sealed class BluetoothBatteryProvider : IBatteryProvider
                 foreach (var di in aeps) _endpoints[di.Id] = di;
                 _nodes.Clear();
             }
-            foreach (var di in nodes) StoreNode(di.Id, di.Properties, isNew: true);
+            foreach (var di in nodes) StoreNode(di.Id, di.Properties, isNew: true, di.Name);
             RaiseChanged();
         }
         catch (Exception ex)
@@ -119,6 +121,21 @@ internal sealed class BluetoothBatteryProvider : IBatteryProvider
 
                 result.Add(new PeripheralDevice(group.Key, name, DeviceClassifier.Classify(name, major, minor), battery, Name));
             }
+
+            // Devices that aren't paired Bluetooth endpoints but for which Windows still reports a level
+            // (a present device node carries it, so the device is attached).
+            var endpointContainers = _endpoints.Values
+                .Select(di => ReadGuid(Prop(di.Properties, AepContainerIdKey)))
+                .Where(g => g is not null).Select(g => g!.Value).ToHashSet();
+            foreach (var n in _nodes.Values)
+            {
+                if (n.Container is not Guid c || n.Battery is not int b) continue;
+                if (c == LocalMachineContainer || endpointContainers.Contains(c)) continue;
+                string key = c.ToString("N");
+                if (result.Any(d => d.Key == key)) continue;
+                string name = n.Name ?? "Wireless device";
+                result.Add(new PeripheralDevice(key, name, DeviceClassifier.Classify(name, null, null), b, Name));
+            }
             return result;
         }
     }
@@ -139,7 +156,7 @@ internal sealed class BluetoothBatteryProvider : IBatteryProvider
     // ---------------------------------------------------------------------
 
     /// <summary>Returns true when the change affects a battery value.</summary>
-    private bool StoreNode(string id, IReadOnlyDictionary<string, object> props, bool isNew)
+    private bool StoreNode(string id, IReadOnlyDictionary<string, object> props, bool isNew, string? name)
     {
         lock (_gate)
         {
@@ -149,6 +166,7 @@ internal sealed class BluetoothBatteryProvider : IBatteryProvider
                 _nodes[id] = s;
             }
             if (props.TryGetValue(ContainerIdKey, out var c) && ReadGuid(c) is Guid g) s.Container = g;
+            if (!string.IsNullOrWhiteSpace(name)) s.Name = name;
 
             int? before = s.Battery;
             if (props.TryGetValue(BatteryLevelKey, out var v)) s.Battery = ReadBattery(v);
